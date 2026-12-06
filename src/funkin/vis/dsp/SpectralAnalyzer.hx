@@ -3,6 +3,10 @@ package funkin.vis.dsp;
 import haxe.ds.Vector;
 
 import lime.media.AudioSource;
+#if (lime_cffi && !lime_miniaudio && !macro)
+import haxe.io.Bytes;
+import lime.utils.UInt8Array;
+#end
 #if (lime_cffi && lime_miniaudio && !macro)
 import lime.media.miniaudio.MAAudioRingBuffer;
 import lime.media.miniaudio.MAAudioRingBufferConfig;
@@ -22,6 +26,9 @@ import lime.media.howlerjs.Howler;
 /** Analyzes the audio of an `AudioSource` and turns it into spectrum bars. */
 class SpectralAnalyzer
 {
+	/** Compile-time capability marker: this build can analyze streamed (data == null) buffers. */
+	public static var streamAudioSupported:Bool = true;
+
 	#if (lime_cffi && lime_miniaudio && !macro)
 	@:noCompletion
 	private static final RING_BUFFER_FRAME_MULTIPLIER:Int = 4;
@@ -71,6 +78,17 @@ class SpectralAnalyzer
 
 	@:noCompletion
 	private var samples:Vector<Float>;
+
+	#if (lime_cffi && !lime_miniaudio && !macro)
+	@:noCompletion
+	private var streamWindow:StreamPcmWindow;
+
+	@:noCompletion
+	private var legacyFrameSize:Int = 4;
+
+	@:noCompletion
+	private var legacyChannels:Int = 2;
+	#end
 
 	@:noCompletion
 	private var sampleRate:Float = 44100;
@@ -171,6 +189,14 @@ class SpectralAnalyzer
 	/** Frees the audio resources used by the analyzer. */
 	public function dispose():Void
 	{
+		#if (lime_cffi && !lime_miniaudio && !macro)
+		if (streamWindow != null)
+		{
+			streamWindow.dispose();
+			streamWindow = null;
+		}
+		#end
+
 		#if (lime_cffi && lime_miniaudio && !macro)
 		if (ringBuffer != null)
 		{
@@ -201,6 +227,11 @@ class SpectralAnalyzer
 	{
 		#if (lime_cffi && lime_miniaudio && !macro)
 		if (ringBuffer == null)
+		{
+			return levels;
+		}
+		#elseif (lime_cffi && !lime_miniaudio && !macro)
+		if (streamWindow == null)
 		{
 			return levels;
 		}
@@ -292,6 +323,8 @@ class SpectralAnalyzer
 		reorderRingBufferToSamples();
 
 		spectrumStale = true;
+		#elseif (lime_cffi && !lime_miniaudio && !macro)
+		captureSamplesFromBuffer();
 		#elseif (js && html5 && lime_howlerjs)
 		if (!audioSource.playing)
 		{
@@ -321,6 +354,58 @@ class SpectralAnalyzer
 		#end
 	}
 
+	#if (lime_cffi && !lime_miniaudio && !macro)
+	@:noCompletion
+	private function captureSamplesFromBuffer():Void
+	{
+		if (!isPlaying())
+		{
+			if (holdLevels || silenced) return;
+			clearSamples();
+			return;
+		}
+
+		silenced = false;
+		if (streamWindow == null) return;
+
+		var rate:Float = audioSource.buffer.sampleRate > 0 ? audioSource.buffer.sampleRate : 44100;
+		var frame:Int = Std.int(audioSource.currentTime / 1000 * rate);
+		var segment:UInt8Array = streamWindow.segment(frame, fftN);
+		if (segment == null) return;
+
+		for (i in 0...fftN)
+		{
+			var base:Int = i * legacyFrameSize;
+			if (base + 1 >= segment.length)
+			{
+				samples[i] = 0;
+				continue;
+			}
+
+			var left:Int = readInt16(segment, base);
+			var right:Int = legacyChannels > 1 && base + 3 < segment.length ? readInt16(segment, base + 2) : left;
+			samples[i] = ((left + right) * 0.5) / 32768;
+		}
+
+		spectrumStale = true;
+	}
+
+	@:noCompletion
+	private inline function isPlaying():Bool
+	{
+		// Lime 8.4 exposes this only on the native backend; newer Lime has a public property.
+		return @:privateAccess audioSource.__backend.playing;
+	}
+
+	@:noCompletion
+	private inline function readInt16(data:UInt8Array, index:Int):Int
+	{
+		var value:Int = data[index] | (data[index + 1] << 8);
+		if (value >= 0x8000) value -= 0x10000;
+		return value;
+	}
+	#end
+
 	@:noCompletion
 	private function clearSamples():Void
 	{
@@ -331,6 +416,11 @@ class SpectralAnalyzer
 		}
 
 		reorderRingBufferToSamples();
+		#elseif (lime_cffi && !lime_miniaudio && !macro)
+		for (i in 0...fftN)
+		{
+			samples[i] = 0;
+		}
 		#elseif (js && html5 && lime_howlerjs)
 		for (i in 0...fftN)
 		{
@@ -352,6 +442,8 @@ class SpectralAnalyzer
 
 		#if (lime_cffi && lime_miniaudio && !macro)
 		createRingBuffer();
+		#elseif (lime_cffi && !lime_miniaudio && !macro)
+		createStreamWindow();
 		#elseif (js && html5 && lime_howlerjs)
 		analyzer.fftSize = fftN;
 		timeBuffer = new Float32Array(fftN);
@@ -371,6 +463,27 @@ class SpectralAnalyzer
 			barHistories[i] ??= new RecentPeakFinder(peakHold);
 		}
 	}
+
+	#if (lime_cffi && !lime_miniaudio && !macro)
+	@:noCompletion
+	private function createStreamWindow():Void
+	{
+		if (streamWindow != null)
+		{
+			streamWindow.dispose();
+			streamWindow = null;
+		}
+		if (audioSource == null || audioSource.buffer == null) return;
+
+		legacyChannels = audioSource.buffer.channels > 0 ? audioSource.buffer.channels : 2;
+		var bits:Int = audioSource.buffer.bitsPerSample > 0 ? audioSource.buffer.bitsPerSample : 16;
+		legacyFrameSize = Std.int(legacyChannels * bits / 8);
+		if (legacyFrameSize < 1) legacyFrameSize = 4;
+
+		sampleRate = audioSource.buffer.sampleRate > 0 ? audioSource.buffer.sampleRate : 44100;
+		streamWindow = new StreamPcmWindow(audioSource.buffer, fftN * 4);
+	}
+	#end
 
 	#if (lime_cffi && lime_miniaudio && !macro)
 	@:noCompletion
